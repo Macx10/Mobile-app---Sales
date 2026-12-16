@@ -1,7 +1,19 @@
-// Demo only: sample data, no server, no saving.
+// Loads real data from mobile_server.py. Entries are NOT sent to the office yet.
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 
-void main() => runApp(const SalesApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final f = await localFile('sync.json');
+    if (await f.exists()) load(jsonDecode(await f.readAsString()));
+  } catch (_) {
+    // Unreadable saved data: start empty and sync again.
+  }
+  runApp(const SalesApp());
+}
 
 class Customer {
   const Customer(this.name, this.place, this.outstanding);
@@ -9,33 +21,58 @@ class Customer {
   final double outstanding;
 }
 
-const routes = <String, List<Customer>>{
-  'North route': [
-    Customer('Sample Stores', 'Market Road', 4520),
-    Customer('Demo Traders', 'Bus Stand', 0),
-    Customer('Test Supermarket', 'Temple Junction', 12750),
-  ],
-  'South route': [
-    Customer('Example Bakery', 'Beach Road', 830),
-    Customer('Trial Agencies', 'Bridge End', 2100),
-  ],
-  'Town route': [
-    Customer('Mock Mart', 'Main Street', 0),
-  ],
-};
+var routes = <String, List<Customer>>{};
+var syncedOn = '';
 
-const items = <String, double>{
-  'Sample biscuit 100g': 10,
-  'Demo soap 75g': 32.5,
-  'Test tea 250g': 115,
-  'Mock oil 1L': 148,
-};
+Future<File> localFile(String name) async =>
+    File('${(await getApplicationDocumentsDirectory()).path}/$name');
+
+void load(dynamic data) {
+  final newRoutes = <String, List<Customer>>{};
+  final newBills = <String, List<(int, double)>>{};
+  final newDays = <String, int>{};
+  final newItems = <String, double>{};
+  final names = <String>{};
+  final today = DateTime.now();
+  for (final p in data['parties']) {
+    final place = '${p['place']}';
+    var name = place.isEmpty ? '${p['name']}' : '${p['name']}, $place';
+    if (!names.add(name)) name = '$name [${p['code']}]';
+    final route = '${p['route']}'.isEmpty ? 'No route' : '${p['route']}';
+    newRoutes
+        .putIfAbsent(route, () => [])
+        .add(Customer(name, place, (p['outstanding'] as num).toDouble()));
+    newDays[name] = (p['credit_days'] as num).toInt();
+    newBills[name] = [
+      for (final b in p['open_bills'])
+        (
+          today.difference(DateTime.parse(b['date'])).inDays,
+          (b['amount'] as num).toDouble()
+        ),
+    ];
+  }
+  for (final i in data['items']) {
+    var name = '${i['name']}';
+    if (newItems.containsKey(name)) name = '$name [${i['code']}]';
+    newItems[name] = (i['rate'] as num).toDouble();
+  }
+  for (final list in newRoutes.values) {
+    list.sort((a, b) => a.name.compareTo(b.name));
+  }
+  routes = newRoutes;
+  bills = newBills;
+  creditDays = newDays;
+  items = newItems;
+  syncedOn = '${data['date']}';
+}
+
+var items = <String, double>{};
 
 class Order {
-  Order(this.customer, this.qty);
+  Order(this.customer, this.qty) : total = orderTotal(qty);
   final String customer;
   final Map<String, int> qty;
-  double get total => orderTotal(qty);
+  final double total;
 }
 
 double orderTotal(Map<String, int> qty) =>
@@ -69,20 +106,12 @@ final damages = <Damage>[];
 // Kept in memory only. Restarting the app clears it.
 final orders = <Order>[];
 
-// Sample bills: (age in days, amount). The real app will get these,
-// and each party's credit days, from the desktop program.
-const bills = <String, List<(int, double)>>{
-  'Sample Stores': [(71, 3200), (10, 1320)],
-  'Demo Traders': [],
-  'Test Supermarket': [(95, 5000), (64, 2750), (10, 5000)],
-  'Example Bakery': [(10, 830)],
-  'Trial Agencies': [(60, 2100)],
-};
-const creditDays = <String, int>{'Trial Agencies': 45};
+var bills = <String, List<(int, double)>>{};
+var creditDays = <String, int>{};
 
 // Cash is set against the oldest bill first. Pending cheques are not counted.
 void warnOverdue(BuildContext context, Customer c) {
-  final limit = creditDays[c.name] ?? 60;
+  final limit = creditDays[c.name] ?? 0;
   var paid = c.outstanding - balance(c);
   final sorted = [...?bills[c.name]]..sort((a, b) => b.$1.compareTo(a.$1));
   final lines = <String>[];
@@ -91,7 +120,7 @@ void warnOverdue(BuildContext context, Customer c) {
     final used = paid < amount ? paid : amount;
     paid -= used;
     final due = amount - used;
-    if (age > limit && due > 0.005) {
+    if (limit > 0 && age > limit && due > 0.005) {
       total += due;
       lines.add('Now $age days: ${money(due)}');
     }
@@ -319,38 +348,92 @@ class SyncPage extends StatefulWidget {
 }
 
 class _SyncPageState extends State<SyncPage> {
+  final address = TextEditingController();
+  final key = TextEditingController();
   bool busy = false;
-  String status = 'Not synced yet';
+  String status = syncedOn.isEmpty ? 'Not synced yet' : 'Data of $syncedOn';
+
+  @override
+  void initState() {
+    super.initState();
+    localFile('address.txt').then((f) async {
+      if (await f.exists()) {
+        final saved = await f.readAsString();
+        if (mounted && address.text.isEmpty) address.text = saved;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    address.dispose();
+    key.dispose();
+    super.dispose();
+  }
 
   Future<void> sync() async {
     setState(() {
       busy = true;
-      status = 'Syncing (pretend)...';
+      status = 'Downloading...';
     });
-    await Future.delayed(const Duration(seconds: 2));
-    if (!mounted) return;
-    setState(() {
-      busy = false;
-      status = 'Demo sync finished. No data was sent.';
-    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    String result;
+    try {
+      final base = address.text.trim().replaceAll(RegExp(r'/+$'), '');
+      final request = await client.getUrl(Uri.parse('$base/sync'));
+      request.headers.set('X-Key', key.text.trim());
+      final response =
+          await request.close().timeout(const Duration(minutes: 3));
+      final body = await response.transform(utf8.decoder).join();
+      if (response.statusCode == 401) {
+        result = 'Wrong key. Check the key on the office PC.';
+      } else if (response.statusCode != 200) {
+        result = 'Server error. Check the office PC window.';
+      } else {
+        load(jsonDecode(body));
+        await (await localFile('sync.json')).writeAsString(body);
+        await (await localFile('address.txt')).writeAsString(base);
+        final count = routes.values.fold(0, (n, l) => n + l.length);
+        result = 'Loaded $count parties and ${items.length} items';
+      }
+    } catch (e) {
+      result = 'Could not sync. Check Wi-Fi and the address.\n$e';
+    } finally {
+      client.close(force: true);
+    }
+    if (mounted) {
+      setState(() {
+        busy = false;
+        status = result;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Sync')),
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (busy) const CircularProgressIndicator(),
-              const SizedBox(height: 16),
-              Text(status),
-              const SizedBox(height: 16),
-              FilledButton(
-                  onPressed: busy ? null : sync,
-                  child: const Text('Sync now')),
-            ],
-          ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            TextField(
+              controller: address,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                  labelText: 'Phone address shown on the office PC'),
+            ),
+            TextField(
+              controller: key,
+              autocorrect: false,
+              decoration: const InputDecoration(labelText: 'Key'),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+                onPressed: busy ? null : sync, child: const Text('Sync now')),
+            const SizedBox(height: 16),
+            if (busy) const Center(child: CircularProgressIndicator()),
+            Text(status),
+          ],
         ),
       );
 }
@@ -364,6 +447,7 @@ class OrderPage extends StatefulWidget {
 
 class _OrderPageState extends State<OrderPage> {
   final qty = <String, int>{};
+  String query = '';
 
   void change(String item, int by) => setState(() {
         final n = (qty[item] ?? 0) + by;
@@ -384,31 +468,56 @@ class _OrderPageState extends State<OrderPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: Text(widget.customer.name)),
-        body: ListView(
-          children: [
-            for (final i in items.entries)
-              ListTile(
-                title: Text(i.key),
-                subtitle: Text('Rate: ${money(i.value)}'),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      tooltip: 'Remove one',
-                      icon: const Icon(Icons.remove),
-                      onPressed: () => change(i.key, -1),
-                    ),
-                    Text('${qty[i.key] ?? 0}'),
-                    IconButton(
-                      tooltip: 'Add one',
-                      icon: const Icon(Icons.add),
-                      onPressed: () => change(i.key, 1),
-                    ),
-                  ],
+        body: Builder(builder: (context) {
+          final q = query.trim().toLowerCase();
+          final shown = q.isEmpty
+              ? qty.keys.toList()
+              : items.keys
+                  .where((n) => n.toLowerCase().contains(q))
+                  .take(100)
+                  .toList();
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: TextField(
+                  decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search item (clear to see the order)'),
+                  onChanged: (v) => setState(() => query = v),
                 ),
               ),
-          ],
-        ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: shown.length,
+                  itemBuilder: (_, n) {
+                    final name = shown[n];
+                    return ListTile(
+                      title: Text(name),
+                      subtitle: Text('Rate: ${money(items[name] ?? 0)}'),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Remove one',
+                            icon: const Icon(Icons.remove),
+                            onPressed: () => change(name, -1),
+                          ),
+                          Text('${qty[name] ?? 0}'),
+                          IconButton(
+                            tooltip: 'Add one',
+                            icon: const Icon(Icons.add),
+                            onPressed: () => change(name, 1),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+        }),
         bottomNavigationBar: SafeArea(
           child: Padding(
             padding: const EdgeInsets.all(12),
@@ -593,7 +702,7 @@ class DamagePage extends StatefulWidget {
 class _DamagePageState extends State<DamagePage> {
   final qty = TextEditingController();
   final remark = TextEditingController();
-  String item = items.keys.first;
+  String? item;
   String? error;
 
   @override
@@ -609,7 +718,12 @@ class _DamagePageState extends State<DamagePage> {
       setState(() => error = 'Enter a whole quantity above zero');
       return;
     }
-    damages.add(Damage(widget.customer.name, item, n, remark.text.trim()));
+    final picked = item;
+    if (picked == null) {
+      setState(() => error = 'Pick an item from the list first');
+      return;
+    }
+    damages.add(Damage(widget.customer.name, picked, n, remark.text.trim()));
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Damage entry saved')));
     Navigator.pop(context);
@@ -621,14 +735,22 @@ class _DamagePageState extends State<DamagePage> {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            DropdownButton<String>(
-              isExpanded: true,
-              value: item,
-              items: [
-                for (final i in items.keys)
-                  DropdownMenuItem(value: i, child: Text(i)),
-              ],
-              onChanged: (v) => setState(() => item = v!),
+            Autocomplete<String>(
+              optionsBuilder: (v) => v.text.trim().isEmpty
+                  ? const Iterable<String>.empty()
+                  : items.keys
+                      .where((n) => n
+                          .toLowerCase()
+                          .contains(v.text.trim().toLowerCase()))
+                      .take(50),
+              onSelected: (v) => item = v,
+              fieldViewBuilder: (_, controller, focus, submit) => TextField(
+                controller: controller,
+                focusNode: focus,
+                onChanged: (_) => item = null,
+                decoration:
+                    const InputDecoration(labelText: 'Search and pick item'),
+              ),
             ),
             TextField(
               controller: qty,
@@ -680,7 +802,7 @@ class LedgerPage extends StatelessWidget {
     var running = customer.outstanding;
     final rows = <Widget>[
       ListTile(
-        title: const Text('Opening balance (sample)'),
+        title: const Text('Outstanding at last sync'),
         trailing: Text(money(running)),
       ),
     ];
