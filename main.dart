@@ -950,7 +950,10 @@ class _SyncPageState extends State<SyncPage> {
       if (waiting.isNotEmpty) {
         final up = await client.postUrl(Uri.parse('$base/upload'));
         up.headers.set('X-Key', key.text.trim());
-        up.add(utf8.encode(jsonEncode({'entries': waiting})));
+        final payload = utf8.encode(jsonEncode({'entries': waiting}));
+        up.headers.contentLength = payload.length;
+        up.headers.set('Content-Type', 'application/json');
+        up.add(payload);
         final reply = await up.close().timeout(const Duration(minutes: 1));
         final text = await reply.transform(utf8.decoder).join();
         if (reply.statusCode != 200) {
