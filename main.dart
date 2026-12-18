@@ -8,6 +8,21 @@ import 'package:path_provider/path_provider.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
+    final f = await localFile('session.json');
+    if (await f.exists()) {
+      final d = jsonDecode(await f.readAsString());
+      serverBase = d['address'] ?? '';
+      authToken = d['token'] ?? '';
+      repName = d['name'] ?? '';
+      repUser = d['user'] ?? '';
+    } else {
+      final a = await localFile('address.txt');
+      if (await a.exists()) serverBase = await a.readAsString();
+    }
+  } catch (_) {
+    // No saved login: the login screen opens.
+  }
+  try {
     docDir = (await getApplicationDocumentsDirectory()).path;
     loadEntries();
     purgeOldOrders();
@@ -40,6 +55,7 @@ class Entry {
   String created = DateTime.now().toIso8601String();
   bool sent = false;
   String sentOn = '';
+  String rep = repUser;
   String status = 'new'; // set by the office: new, entered or rejected
   bool get open => status == 'new';
   String get label => !sent
@@ -55,6 +71,7 @@ class Entry {
     created = m['created'];
     sent = m['sent'];
     sentOn = m['sentOn'] ?? '';
+    rep = m['rep'] ?? '';
     status = m['status'];
   }
 
@@ -63,6 +80,7 @@ class Entry {
         'created': created,
         'sent': sent,
         'sentOn': sentOn,
+        'rep': rep,
         'status': status,
         'type': type,
         'data': data,
@@ -175,8 +193,13 @@ var items = <String, double>{};
 var itemCodes = <String, String>{};
 var itemMrp = <String, double>{};
 var itemStock = <String, double>{};
-var lastKey = '';
 var serverBase = '';
+var authToken = '';
+var repName = '';
+var repUser = '';
+
+Future<void> saveSession() async => (await localFile('session.json')).writeAsString(
+    jsonEncode({'address': serverBase, 'token': authToken, 'name': repName, 'user': repUser}));
 
 class Order extends Entry {
   Order(this.customer, this.qty,
@@ -301,7 +324,7 @@ class SalesApp extends StatelessWidget {
             centerTitle: false,
           ),
         ),
-        home: const LoginPage(),
+        home: authToken.isEmpty ? const LoginPage() : const HomePage(),
       );
 }
 
@@ -315,24 +338,73 @@ class LoginPage extends StatefulWidget {
 }
 
 class _LoginPageState extends State<LoginPage> {
+  late final address = TextEditingController(text: serverBase);
   final user = TextEditingController();
-  final pass = TextEditingController();
+  final pin = TextEditingController();
   String? error;
+  bool busy = false;
 
   @override
   void dispose() {
+    address.dispose();
     user.dispose();
-    pass.dispose();
+    pin.dispose();
     super.dispose();
   }
 
-  void login() {
-    if (user.text.trim() == 'rep' && pass.text == '1234') {
-      Navigator.pushReplacement(
-          context, MaterialPageRoute(builder: (_) => const HomePage()));
-    } else {
-      setState(() => error = 'Use user name rep and password 1234');
+  Future<void> login() async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final base = address.text.trim().replaceAll(RegExp(r'/+$'), '');
+      final request = await client.postUrl(Uri.parse('$base/login'));
+      final payload = utf8.encode(
+          jsonEncode({'username': user.text.trim(), 'pin': pin.text.trim()}));
+      request.headers.contentLength = payload.length;
+      request.headers.set('Content-Type', 'application/json');
+      request.add(payload);
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      final text = await response.transform(utf8.decoder).join();
+      if (response.statusCode == 401) {
+        error = '${jsonDecode(text)['error'] ?? 'Wrong user name or PIN'}';
+      } else if (response.statusCode != 200) {
+        error = 'Server error. Check the office PC window.';
+      } else {
+        final d = jsonDecode(text);
+        final u = '${d['username']}';
+        final all = [...orders, ...receipts, ...damages];
+        if (all.any((e) => !e.sent && e.rep.isNotEmpty && e.rep != u)) {
+          error = 'This phone holds entries of another rep that are not '
+              'uploaded. That rep must log in and upload them first.';
+        } else {
+          if (all.any((e) => e.rep.isNotEmpty && e.rep != u)) {
+            orders.clear();
+            receipts.clear();
+            damages.clear();
+            saveEntries();
+          }
+          authToken = '${d['token']}';
+          repName = '${d['name']}';
+          repUser = u;
+          serverBase = base;
+          await saveSession();
+          if (!mounted) return;
+          Navigator.pushReplacement(
+              context, MaterialPageRoute(builder: (_) => const HomePage()));
+          return;
+        }
+      }
+    } catch (_) {
+      error = 'Could not reach the office PC. Check Wi-Fi and the address.';
+    } finally {
+      client.close(force: true);
     }
+    if (mounted) setState(() => busy = false);
   }
 
   @override
@@ -341,25 +413,35 @@ class _LoginPageState extends State<LoginPage> {
           child: ListView(
             padding: const EdgeInsets.all(24),
             children: [
-              const SizedBox(height: 80),
+              const SizedBox(height: 60),
               Text('Field Sales',
                   style: Theme.of(context).textTheme.headlineLarge),
               const SizedBox(height: 32),
               TextField(
+                controller: address,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                    labelText: 'Office address (http://...:8765)'),
+              ),
+              TextField(
                 controller: user,
+                autocorrect: false,
                 decoration: const InputDecoration(labelText: 'User name'),
               ),
               TextField(
-                controller: pass,
+                controller: pin,
                 obscureText: true,
-                onSubmitted: (_) => login(),
-                decoration: InputDecoration(
-                    labelText: 'Password', errorText: error),
+                keyboardType: TextInputType.number,
+                onSubmitted: (_) => busy ? null : login(),
+                decoration: InputDecoration(labelText: 'PIN', errorText: error),
               ),
               const SizedBox(height: 24),
-              FilledButton(onPressed: login, child: const Text('Log in')),
+              FilledButton(
+                  onPressed: busy ? null : login,
+                  child: Text(busy ? 'Please wait...' : 'Log in')),
               const SizedBox(height: 12),
-              const Text('Demo login: rep / 1234'),
+              const Text('Your user name and PIN come from the office. '
+                  'You need the office Wi-Fi to log in.'),
             ],
           ),
         ),
@@ -512,6 +594,7 @@ class DashboardPage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (repName.isNotEmpty) Text('Hello, $repName'),
                 Text('${now.day}/${now.month}/${now.year}',
                     style: const TextStyle(
                         fontSize: 22, fontWeight: FontWeight.w700)),
@@ -907,8 +990,7 @@ class SyncPage extends StatefulWidget {
 }
 
 class _SyncPageState extends State<SyncPage> {
-  final address = TextEditingController();
-  final key = TextEditingController();
+  late final address = TextEditingController(text: serverBase);
   bool busy = false;
   String status = loadError.isNotEmpty
       ? 'Saved entries could not be read: $loadError'
@@ -917,26 +999,42 @@ class _SyncPageState extends State<SyncPage> {
           : 'Data of $syncedOn';
 
   @override
-  void initState() {
-    super.initState();
-    key.text = lastKey;
-    localFile('address.txt').then((f) async {
-      if (await f.exists()) {
-        final saved = await f.readAsString();
-        if (mounted && address.text.isEmpty) address.text = saved;
-      }
-    });
-  }
-
-  @override
   void dispose() {
     address.dispose();
-    key.dispose();
     super.dispose();
   }
 
+  Future<void> logout() async {
+    final unsent =
+        [...orders, ...receipts, ...damages].where((e) => !e.sent).length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Log out?'),
+        content: Text(unsent > 0
+            ? '$unsent entries are not uploaded. They stay on this phone and only $repName can upload them.'
+            : 'You will need your PIN to log in again.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Stay')),
+          TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Log out')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    authToken = '';
+    repName = '';
+    repUser = '';
+    await saveSession();
+    if (!mounted) return;
+    Navigator.pushAndRemoveUntil(context,
+        MaterialPageRoute(builder: (_) => const LoginPage()), (_) => false);
+  }
+
   Future<void> sync() async {
-    lastKey = key.text.trim();
     setState(() {
       busy = true;
       status = 'Downloading...';
@@ -949,7 +1047,7 @@ class _SyncPageState extends State<SyncPage> {
       final waiting = allEntries().where((e) => e['status'] == 'new').toList();
       if (waiting.isNotEmpty) {
         final up = await client.postUrl(Uri.parse('$base/upload'));
-        up.headers.set('X-Key', key.text.trim());
+        up.headers.set('X-Token', authToken);
         final payload = utf8.encode(jsonEncode({'entries': waiting}));
         up.headers.contentLength = payload.length;
         up.headers.set('Content-Type', 'application/json');
@@ -958,7 +1056,7 @@ class _SyncPageState extends State<SyncPage> {
         final text = await reply.transform(utf8.decoder).join();
         if (reply.statusCode != 200) {
           throw HttpException(reply.statusCode == 401
-              ? 'Wrong key'
+              ? 'Login no longer valid. Log out and log in again.'
               : 'Upload failed (${reply.statusCode})');
         }
         final statuses = jsonDecode(text)['statuses'];
@@ -974,24 +1072,26 @@ class _SyncPageState extends State<SyncPage> {
         saveEntries();
       }
       final request = await client.getUrl(Uri.parse('$base/sync'));
-      request.headers.set('X-Key', key.text.trim());
+      request.headers.set('X-Token', authToken);
       final response =
           await request.close().timeout(const Duration(minutes: 3));
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode == 401) {
-        result = 'Wrong key. Check the key on the office PC.';
+        result = 'Login no longer valid. Log out and log in again.';
       } else if (response.statusCode != 200) {
         result = 'Server error. Check the office PC window.';
       } else {
         load(jsonDecode(body));
         await (await localFile('sync.json')).writeAsString(body);
-        await (await localFile('address.txt')).writeAsString(base);
         serverBase = base;
+        await saveSession();
         final count = routes.values.fold(0, (n, l) => n + l.length);
         result = 'Loaded $count parties and ${items.length} items';
       }
     } catch (e) {
-      result = 'Could not sync. Check Wi-Fi and the address.\n$e';
+      result = e is HttpException
+          ? e.message
+          : 'Could not sync. Check Wi-Fi and the address.\n$e';
     } finally {
       client.close(force: true);
     }
@@ -1009,16 +1109,13 @@ class _SyncPageState extends State<SyncPage> {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            Text('Logged in as $repName',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
             TextField(
               controller: address,
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
-                  labelText: 'Phone address shown on the office PC'),
-            ),
-            TextField(
-              controller: key,
-              autocorrect: false,
-              decoration: const InputDecoration(labelText: 'Key'),
+                  labelText: 'Office address (changes if the office PC changes)'),
             ),
             const SizedBox(height: 16),
             FilledButton(
@@ -1026,6 +1123,9 @@ class _SyncPageState extends State<SyncPage> {
             const SizedBox(height: 16),
             if (busy) const Center(child: CircularProgressIndicator()),
             Text(status),
+            const SizedBox(height: 32),
+            OutlinedButton(
+                onPressed: busy ? null : logout, child: const Text('Log out')),
           ],
         ),
       );
@@ -1520,9 +1620,8 @@ class _LedgerPageState extends State<LedgerPage> {
   }
 
   Future<void> fetch() async {
-    if (serverBase.isEmpty || lastKey.isEmpty) {
-      setState(() => error =
-          'To see the office ledger, sync once on the office Wi-Fi first.');
+    if (serverBase.isEmpty || authToken.isEmpty) {
+      setState(() => error = 'Log in and sync on the office Wi-Fi first.');
       return;
     }
     setState(() {
@@ -1535,14 +1634,14 @@ class _LedgerPageState extends State<LedgerPage> {
       final code = Uri.encodeQueryComponent(widget.customer.code);
       final request =
           await client.getUrl(Uri.parse('$serverBase/ledger?code=$code'));
-      request.headers.set('X-Key', lastKey);
+      request.headers.set('X-Token', authToken);
       final response =
           await request.close().timeout(const Duration(seconds: 90));
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode == 200) {
         data = jsonDecode(body);
       } else if (response.statusCode == 401) {
-        error = 'Wrong key. Sync again.';
+        error = 'Login no longer valid. Log out and log in again.';
       } else {
         error = 'Server error. Check the office PC window.';
       }
