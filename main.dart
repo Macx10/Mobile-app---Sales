@@ -1,0 +1,1539 @@
+// Loads data from mobile_server.py and sends entries there for office approval.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    docDir = (await getApplicationDocumentsDirectory()).path;
+    loadEntries();
+    purgeOldOrders();
+  } catch (e) {
+    loadError = '$e';
+  }
+  try {
+    final f = await localFile('sync.json');
+    if (await f.exists()) load(jsonDecode(await f.readAsString()));
+  } catch (_) {
+    // Unreadable saved data: start empty and sync again.
+  }
+  runApp(const SalesApp());
+}
+
+class Customer {
+  const Customer(this.name, this.place, this.outstanding, [this.code = '']);
+  final String name, place, code;
+  final double outstanding;
+}
+
+var routes = <String, List<Customer>>{};
+var syncedOn = '';
+var docDir = '';
+var loadError = '';
+
+class Entry {
+  String id =
+      '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32)}';
+  String created = DateTime.now().toIso8601String();
+  bool sent = false;
+  String sentOn = '';
+  String status = 'new'; // set by the office: new, entered or rejected
+  bool get open => status == 'new';
+  String get label => !sent
+      ? 'Not sent'
+      : open
+          ? 'Sent, waiting for office'
+          : status == 'entered'
+              ? 'Entered in office'
+              : 'Rejected by office';
+
+  void restore(dynamic m) {
+    id = m['id'];
+    created = m['created'];
+    sent = m['sent'];
+    sentOn = m['sentOn'] ?? '';
+    status = m['status'];
+  }
+
+  Map<String, dynamic> wrap(String type, Map<String, dynamic> data) => {
+        'id': id,
+        'created': created,
+        'sent': sent,
+        'sentOn': sentOn,
+        'status': status,
+        'type': type,
+        'data': data,
+      };
+}
+
+// Unsent orders stay on the phone this many days, then show a warning.
+const maxUnsentDays = 4;
+
+String dayOf(DateTime d) => d.toIso8601String().substring(0, 10);
+
+// Orders uploaded on an earlier day are cleared. Unsent ones are never removed.
+void purgeOldOrders() {
+  final today = dayOf(DateTime.now());
+  final before = orders.length;
+  orders.removeWhere((o) => o.sent && o.sentOn != today);
+  if (orders.length != before) saveEntries();
+}
+
+List<Map<String, dynamic>> allEntries() => [
+      for (final o in orders) o.toJson(),
+      for (final r in receipts) r.toJson(),
+      for (final d in damages) d.toJson(),
+    ];
+
+void saveEntries() {
+  // Stop rather than overwrite a saved file that could not be read.
+  if (loadError.isNotEmpty) throw StateError('Saved entries unreadable');
+  final tmp = File('$docDir/entries.tmp');
+  tmp.writeAsStringSync(jsonEncode(allEntries()), flush: true);
+  tmp.renameSync('$docDir/entries.json');
+}
+
+void loadEntries() {
+  final f = File('$docDir/entries.json');
+  if (!f.existsSync()) return;
+  for (final m in jsonDecode(f.readAsStringSync())) {
+    final d = m['data'];
+    if (m['type'] == 'order') {
+      orders.add(Order(d['customer'], Map<String, int>.from(d['qty']),
+          saved: (d['total'] as num).toDouble(),
+          partyCode: d['partyCode'] ?? '',
+          savedLines: d['lines'])
+        ..restore(m));
+    } else if (m['type'] == 'receipt') {
+      receipts.add(Receipt(d['customer'], (d['amount'] as num).toDouble(),
+          d['details'], d['receiptNo'])
+        ..restore(m));
+    } else {
+      damages.add(
+          Damage(d['customer'], d['item'], d['qty'], d['remark'])..restore(m));
+    }
+  }
+}
+
+Future<File> localFile(String name) async =>
+    File('${(await getApplicationDocumentsDirectory()).path}/$name');
+
+void load(dynamic data) {
+  final newRoutes = <String, List<Customer>>{};
+  final newBills = <String, List<(int, double)>>{};
+  final newDays = <String, int>{};
+  final newItems = <String, double>{};
+  final newCodes = <String, String>{};
+  final newMrp = <String, double>{};
+  final newStock = <String, double>{};
+  final names = <String>{};
+  final today = DateTime.now();
+  for (final p in data['parties']) {
+    final place = '${p['place']}';
+    var name = place.isEmpty ? '${p['name']}' : '${p['name']}, $place';
+    if (!names.add(name)) name = '$name [${p['code']}]';
+    final route = '${p['route']}'.isEmpty ? 'No route' : '${p['route']}';
+    newRoutes
+        .putIfAbsent(route, () => [])
+        .add(Customer(name, place, (p['outstanding'] as num).toDouble(),
+            '${p['code']}'));
+    newDays[name] = (p['credit_days'] as num).toInt();
+    newBills[name] = [
+      for (final b in p['open_bills'])
+        (
+          today.difference(DateTime.parse(b['date'])).inDays,
+          (b['amount'] as num).toDouble()
+        ),
+    ];
+  }
+  for (final i in data['items']) {
+    var name = '${i['name']}';
+    if (newItems.containsKey(name)) name = '$name [${i['code']}]';
+    newItems[name] = (i['rate'] as num).toDouble();
+    newCodes[name] = '${i['code']}';
+    newMrp[name] = (i['mrp'] as num).toDouble();
+    newStock[name] = (i['stock'] as num).toDouble();
+  }
+  for (final list in newRoutes.values) {
+    list.sort((a, b) => a.name.compareTo(b.name));
+  }
+  routes = newRoutes;
+  bills = newBills;
+  creditDays = newDays;
+  items = newItems;
+  itemCodes = newCodes;
+  itemMrp = newMrp;
+  itemStock = newStock;
+  syncedOn = '${data['date']}';
+}
+
+var items = <String, double>{};
+var itemCodes = <String, String>{};
+var itemMrp = <String, double>{};
+var itemStock = <String, double>{};
+var lastKey = '';
+
+class Order extends Entry {
+  Order(this.customer, this.qty,
+      {double? saved, this.partyCode = '', List<dynamic>? savedLines})
+      : total = saved ?? orderTotal(qty),
+        lines = savedLines ??
+            [
+              for (final e in qty.entries)
+                {
+                  'code': itemCodes[e.key] ?? '',
+                  'name': e.key,
+                  'qty': e.value,
+                  'rate': items[e.key] ?? 0,
+                },
+            ];
+  final String partyCode;
+  final List<dynamic> lines;
+  Map<String, dynamic> toJson() => wrap('order', {
+        'customer': customer,
+        'partyCode': partyCode,
+        'qty': qty,
+        'total': total,
+        'lines': lines,
+      });
+  final String customer;
+  final Map<String, int> qty;
+  final double total;
+}
+
+double orderTotal(Map<String, int> qty) =>
+    qty.entries.fold(0, (sum, e) => sum + (items[e.key] ?? 0) * e.value);
+
+class Receipt extends Entry {
+  Map<String, dynamic> toJson() => wrap('receipt', {
+        'customer': customer,
+        'amount': amount,
+        'details': details,
+        'receiptNo': receiptNo,
+      });
+  Receipt(this.customer, this.amount, this.details, this.receiptNo);
+  final String customer, details, receiptNo;
+  final double amount;
+  bool get pending => details.startsWith('Cheque');
+}
+
+double pendingCheques(Customer c) => receipts
+    .where((r) => r.customer == c.name && r.pending && r.open)
+    .fold(0.0, (sum, r) => sum + r.amount);
+
+final receipts = <Receipt>[];
+
+double balance(Customer c) => receipts
+    .where((r) => r.customer == c.name && !r.pending && r.open)
+    .fold(c.outstanding, (sum, r) => sum - r.amount);
+
+class Damage extends Entry {
+  Map<String, dynamic> toJson() => wrap('damage', {
+        'customer': customer,
+        'item': item,
+        'qty': qty,
+        'remark': remark,
+      });
+  Damage(this.customer, this.item, this.qty, this.remark);
+  final String customer, item, remark;
+  final int qty;
+}
+
+final damages = <Damage>[];
+
+final orders = <Order>[];
+
+var bills = <String, List<(int, double)>>{};
+var creditDays = <String, int>{};
+
+// Cash is set against the oldest bill first. Pending cheques are not counted.
+({int limit, List<String> lines, double total}) overdueInfo(Customer c) {
+  final limit = creditDays[c.name] ?? 0;
+  var paid = c.outstanding - balance(c);
+  final sorted = [...?bills[c.name]]..sort((a, b) => b.$1.compareTo(a.$1));
+  final lines = <String>[];
+  var total = 0.0;
+  for (final (age, amount) in sorted) {
+    final used = paid < amount ? paid : amount;
+    paid -= used;
+    final due = amount - used;
+    if (limit > 0 && age > limit && due > 0.005) {
+      total += due;
+      lines.add('Now $age days: ${money(due)}');
+    }
+  }
+  return (limit: limit, lines: lines, total: total);
+}
+
+void warnOverdue(BuildContext context, Customer c) {
+  final info = overdueInfo(c);
+  final messenger = ScaffoldMessenger.of(context)..clearSnackBars();
+  if (info.lines.isEmpty) return;
+  messenger.showSnackBar(SnackBar(
+    duration: const Duration(seconds: 8),
+    showCloseIcon: true,
+    backgroundColor: Colors.red.shade800,
+    content: Text('Credit days exceeded (limit ${info.limit} days)\n'
+        '${info.lines.join('\n')}\nTotal overdue: ${money(info.total)}\n'
+        'Total outstanding: ${money(balance(c))}'),
+  ));
+}
+
+String money(double v) => '₹${v.toStringAsFixed(2)}';
+
+class SalesApp extends StatelessWidget {
+  const SalesApp({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'Field Sales',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          colorSchemeSeed: const Color(0xFF3F51B5),
+          scaffoldBackgroundColor: const Color(0xFFF3F5FA),
+          appBarTheme: const AppBarTheme(
+            backgroundColor: Color(0xFFF3F5FA),
+            surfaceTintColor: Colors.transparent,
+            centerTitle: false,
+          ),
+        ),
+        home: const LoginPage(),
+      );
+}
+
+void open(BuildContext context, Widget page) => Navigator.push(
+    context, MaterialPageRoute(builder: (_) => page));
+
+class LoginPage extends StatefulWidget {
+  const LoginPage({super.key});
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  final user = TextEditingController();
+  final pass = TextEditingController();
+  String? error;
+
+  @override
+  void dispose() {
+    user.dispose();
+    pass.dispose();
+    super.dispose();
+  }
+
+  void login() {
+    if (user.text.trim() == 'rep' && pass.text == '1234') {
+      Navigator.pushReplacement(
+          context, MaterialPageRoute(builder: (_) => const HomePage()));
+    } else {
+      setState(() => error = 'Use user name rep and password 1234');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(24),
+            children: [
+              const SizedBox(height: 80),
+              Text('Field Sales',
+                  style: Theme.of(context).textTheme.headlineLarge),
+              const SizedBox(height: 32),
+              TextField(
+                controller: user,
+                decoration: const InputDecoration(labelText: 'User name'),
+              ),
+              TextField(
+                controller: pass,
+                obscureText: true,
+                onSubmitted: (_) => login(),
+                decoration: InputDecoration(
+                    labelText: 'Password', errorText: error),
+              ),
+              const SizedBox(height: 24),
+              FilledButton(onPressed: login, child: const Text('Log in')),
+              const SizedBox(height: 12),
+              const Text('Demo login: rep / 1234'),
+            ],
+          ),
+        ),
+      );
+}
+
+bool isToday(Entry e) => e.created.startsWith(dayOf(DateTime.now()));
+
+String qtyText(num v) => v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
+
+Widget panel(BuildContext context,
+    {required Widget child,
+    VoidCallback? onTap,
+    EdgeInsets padding = const EdgeInsets.all(16)}) {
+  final line = Theme.of(context).colorScheme.outlineVariant;
+  return Container(
+    margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: line),
+    ),
+    child: Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(20),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        child: Padding(padding: padding, child: child),
+      ),
+    ),
+  );
+}
+
+Widget stat(BuildContext context, IconData icon, String label, String value) =>
+    Expanded(
+      child: panel(
+        context,
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(height: 8),
+            Text(value,
+                style: const TextStyle(
+                    fontSize: 18, fontWeight: FontWeight.w700)),
+            Text(label),
+          ],
+        ),
+      ),
+    );
+
+List<Widget> billTiles(Customer c) {
+  final list = [...?bills[c.name]]..sort((a, b) => b.$1.compareTo(a.$1));
+  final limit = creditDays[c.name] ?? 0;
+  if (list.isEmpty) return const [];
+  return [
+    const Padding(
+      padding: EdgeInsets.only(top: 12, bottom: 4),
+      child: Text('Open bills, oldest first',
+          style: TextStyle(fontWeight: FontWeight.w600)),
+    ),
+    for (final (age, amount) in list)
+      ListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text('$age days old'),
+        trailing: Text(
+          money(amount),
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: limit > 0 && age > limit ? Colors.red.shade800 : null,
+          ),
+        ),
+      ),
+    const Divider(),
+  ];
+}
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  int tab = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = <Widget>[
+      DashboardPage(onSync: () => setState(() => tab = 3)),
+      const CustomersTab(),
+      const ReportsPage(),
+      const SyncPage(),
+    ];
+    return Scaffold(
+      body: pages[tab],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: (i) => setState(() => tab = i),
+        destinations: const [
+          NavigationDestination(
+              icon: Icon(Icons.today_outlined),
+              selectedIcon: Icon(Icons.today),
+              label: 'Today'),
+          NavigationDestination(
+              icon: Icon(Icons.storefront_outlined),
+              selectedIcon: Icon(Icons.storefront),
+              label: 'Customers'),
+          NavigationDestination(
+              icon: Icon(Icons.bar_chart_outlined),
+              selectedIcon: Icon(Icons.bar_chart),
+              label: 'Reports'),
+          NavigationDestination(
+              icon: Icon(Icons.sync_outlined),
+              selectedIcon: Icon(Icons.sync),
+              label: 'Sync'),
+        ],
+      ),
+    );
+  }
+}
+
+class DashboardPage extends StatelessWidget {
+  const DashboardPage({required this.onSync, super.key});
+  final VoidCallback onSync;
+
+  @override
+  Widget build(BuildContext context) {
+    final todayOrders = orders.where(isToday).toList();
+    final todayReceipts = receipts.where(isToday).toList();
+    final todayDamages = damages.where(isToday).toList();
+    final visited = <String>{
+      for (final o in todayOrders) o.customer,
+      for (final r in todayReceipts) r.customer,
+      for (final d in todayDamages) d.customer,
+    };
+    final waiting =
+        [...orders, ...receipts, ...damages].where((e) => !e.sent).length;
+    final now = DateTime.now();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Today')),
+      body: ListView(
+        children: [
+          panel(
+            context,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${now.day}/${now.month}/${now.year}',
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 4),
+                Text(syncedOn.isEmpty
+                    ? 'No data yet. Open the Sync tab.'
+                    : 'Office data of $syncedOn'),
+              ],
+            ),
+          ),
+          Row(children: [
+            stat(context, Icons.receipt_long, 'Orders',
+                '${todayOrders.length}  ${money(todayOrders.fold(0.0, (t, o) => t + o.total))}'),
+            stat(context, Icons.payments, 'Collected',
+                money(todayReceipts.fold(0.0, (t, r) => t + r.amount))),
+          ]),
+          Row(children: [
+            stat(context, Icons.storefront, 'Customers visited',
+                '${visited.length}'),
+            stat(context, Icons.broken_image, 'Damage entries',
+                '${todayDamages.length}'),
+          ]),
+          if (waiting > 0)
+            panel(
+              context,
+              child: Row(children: [
+                const Icon(Icons.cloud_upload_outlined),
+                const SizedBox(width: 12),
+                Expanded(child: Text('$waiting entries are not uploaded yet')),
+                FilledButton.tonal(onPressed: onSync, child: const Text('Sync')),
+              ]),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+String? tabRoute;
+var tabQuery = '';
+
+class CustomersTab extends StatefulWidget {
+  const CustomersTab({super.key});
+  @override
+  State<CustomersTab> createState() => _CustomersTabState();
+}
+
+class _CustomersTabState extends State<CustomersTab> {
+  late final search = TextEditingController(text: tabQuery);
+
+  @override
+  void dispose() {
+    search.dispose();
+    super.dispose();
+  }
+
+  Future<void> openCustomer(Customer c) async {
+    await Navigator.push(
+        context, MaterialPageRoute(builder: (_) => CustomerPage(c)));
+    if (mounted) setState(() {});
+  }
+
+  Widget tag(String label, bool on) => Container(
+        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: on
+              ? Theme.of(context).colorScheme.primaryContainer
+              : Colors.grey.shade200,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(label,
+            style: TextStyle(
+                fontSize: 12,
+                color: on ? null : Colors.grey.shade600,
+                fontWeight: on ? FontWeight.w600 : FontWeight.normal)),
+      );
+
+  Widget card(Customer c) {
+    final info = overdueInfo(c);
+    final hasOrder = orders.any((o) => isToday(o) && o.customer == c.name);
+    final hasPay = receipts.any((r) => isToday(r) && r.customer == c.name);
+    final hasDamage = damages.any((d) => isToday(d) && d.customer == c.name);
+    return panel(
+      context,
+      onTap: () => openCustomer(c),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Expanded(
+              child: Text(c.name,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w700)),
+            ),
+            Text(money(balance(c)),
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+          ]),
+          if (c.place.isNotEmpty) Text(c.place),
+          if (info.total > 0)
+            Text('Overdue ${money(info.total)}',
+                style: TextStyle(
+                    color: Colors.red.shade800, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Row(children: [
+            tag('Order', hasOrder),
+            tag('Collection', hasPay),
+            tag('Damage', hasDamage),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (tabRoute != null && !routes.containsKey(tabRoute)) tabRoute = null;
+    final names = routes.keys.toList()..sort();
+    final all = <Customer>[
+      for (final e in routes.entries)
+        if (tabRoute == null || e.key == tabRoute) ...e.value,
+    ];
+    final q = tabQuery.trim().toLowerCase();
+    final shown =
+        q.isEmpty ? all : all.where((c) => c.name.toLowerCase().contains(q)).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Customers')),
+      body: routes.isEmpty
+          ? const Center(child: Text('No data yet. Open the Sync tab and download.'))
+          : Column(
+              children: [
+                SizedBox(
+                  height: 48,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    children: [
+                      for (final n in [null, ...names])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ChoiceChip(
+                            label: Text(n ?? 'All routes'),
+                            selected: tabRoute == n,
+                            onSelected: (_) => setState(() => tabRoute = n),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: TextField(
+                    controller: search,
+                    decoration: InputDecoration(
+                      prefixIcon: const Icon(Icons.search),
+                      hintText: 'Search customer (${shown.length})',
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                    onChanged: (v) => setState(() => tabQuery = v),
+                  ),
+                ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: shown.length,
+                    itemBuilder: (_, i) => card(shown[i]),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+class CustomerPage extends StatefulWidget {
+  const CustomerPage(this.customer, {super.key});
+  final Customer customer;
+  @override
+  State<CustomerPage> createState() => _CustomerPageState();
+}
+
+class _CustomerPageState extends State<CustomerPage> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) warnOverdue(context, widget.customer);
+    });
+  }
+
+  Future<void> go(Widget page) async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+    if (mounted) setState(() {});
+  }
+
+  Widget action(IconData icon, String title, Widget page) => panel(
+        context,
+        onTap: () => go(page),
+        child: Row(children: [
+          Icon(icon, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(width: 16),
+          Expanded(
+              child: Text(title,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w600))),
+          const Icon(Icons.chevron_right),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.customer;
+    final info = overdueInfo(c);
+    final mine = <Entry>[
+      ...orders.where((o) => isToday(o) && o.customer == c.name),
+      ...receipts.where((r) => isToday(r) && r.customer == c.name),
+      ...damages.where((d) => isToday(d) && d.customer == c.name),
+    ];
+    String describe(Entry e) => e is Order
+        ? 'Order ${money(e.total)}'
+        : e is Receipt
+            ? '${e.pending ? 'Cheque' : 'Cash'} ${money(e.amount)}'
+            : e is Damage
+                ? 'Damage: ${e.item} x ${e.qty}'
+                : '';
+    return Scaffold(
+      appBar: AppBar(title: Text(c.name)),
+      body: ListView(
+        children: [
+          panel(
+            context,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (c.place.isNotEmpty) Text(c.place),
+                const SizedBox(height: 8),
+                Text('Outstanding ${money(balance(c))}',
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w700)),
+                if (info.total > 0)
+                  Text('Overdue ${money(info.total)} (limit ${info.limit} days)',
+                      style: TextStyle(
+                          color: Colors.red.shade800,
+                          fontWeight: FontWeight.w600)),
+                if (pendingCheques(c) > 0)
+                  Text('Cheques pending ${money(pendingCheques(c))}'),
+              ],
+            ),
+          ),
+          action(Icons.add_shopping_cart, 'New order', OrderPage(c)),
+          action(Icons.payments, 'Collect payment', CollectPage(c)),
+          action(Icons.broken_image, 'Damage entry', DamagePage(c)),
+          action(Icons.menu_book, 'Ledger', LedgerPage(c)),
+          if (mine.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+              child: Text('Today with this customer',
+                  style: Theme.of(context).textTheme.titleSmall),
+            ),
+          for (final e in mine)
+            ListTile(title: Text(describe(e)), subtitle: Text(e.label)),
+          const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+}
+
+class ReportsPage extends StatelessWidget {
+  const ReportsPage({super.key});
+
+  Widget item(BuildContext context, IconData icon, String title, String sub,
+          Widget page) =>
+      panel(
+        context,
+        onTap: () =>
+            Navigator.push(context, MaterialPageRoute(builder: (_) => page)),
+        child: Row(children: [
+          Icon(icon, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w600)),
+                Text(sub),
+              ],
+            ),
+          ),
+          const Icon(Icons.chevron_right),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final totalOs = routes.values
+        .expand((l) => l)
+        .fold(0.0, (t, c) => t + balance(c));
+    return Scaffold(
+      appBar: AppBar(title: const Text('Reports')),
+      body: ListView(
+        children: [
+          item(context, Icons.receipt_long, 'Order register',
+              '${orders.length} on this phone', const OrdersPage()),
+          item(context, Icons.payments, 'Collection register',
+              '${receipts.length} entries', const ReceiptsPage()),
+          item(context, Icons.broken_image, 'Damage register',
+              '${damages.length} entries', const DamagesPage()),
+          item(context, Icons.account_balance_wallet, 'Outstanding report',
+              'Total ${money(totalOs)}', const OutstandingPage()),
+        ],
+      ),
+    );
+  }
+}
+
+class OutstandingPage extends StatefulWidget {
+  const OutstandingPage({super.key});
+  @override
+  State<OutstandingPage> createState() => _OutstandingPageState();
+}
+
+class _OutstandingPageState extends State<OutstandingPage> {
+  String? route;
+
+  @override
+  Widget build(BuildContext context) {
+    final list = [
+      for (final e in routes.entries)
+        if (route == null || e.key == route) ...e.value,
+    ].where((c) => balance(c).abs() > 0.005).toList()
+      ..sort((a, b) => balance(b).compareTo(balance(a)));
+    final total = list.fold(0.0, (t, c) => t + balance(c));
+    return Scaffold(
+      appBar: AppBar(title: const Text('Outstanding')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: DropdownButton<String?>(
+              isExpanded: true,
+              value: routes.containsKey(route) ? route : null,
+              items: [
+                const DropdownMenuItem<String?>(
+                    value: null, child: Text('All routes')),
+                for (final n in routes.keys.toList()..sort())
+                  DropdownMenuItem<String?>(value: n, child: Text(n)),
+              ],
+              onChanged: (v) => setState(() => route = v),
+            ),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: list.length,
+              itemBuilder: (_, i) => ListTile(
+                title: Text(list[i].name),
+                trailing: Text(money(balance(list[i])),
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+              ),
+            ),
+          ),
+          Container(
+            color: Colors.white,
+            padding: const EdgeInsets.all(16),
+            child: SafeArea(
+              top: false,
+              child: Row(children: [
+                const Expanded(
+                    child: Text('Total outstanding',
+                        style: TextStyle(fontWeight: FontWeight.w700))),
+                Text(money(total),
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.w700)),
+              ]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class SyncPage extends StatefulWidget {
+  const SyncPage({super.key});
+  @override
+  State<SyncPage> createState() => _SyncPageState();
+}
+
+class _SyncPageState extends State<SyncPage> {
+  final address = TextEditingController();
+  final key = TextEditingController();
+  bool busy = false;
+  String status = loadError.isNotEmpty
+      ? 'Saved entries could not be read: $loadError'
+      : syncedOn.isEmpty
+          ? 'Not synced yet'
+          : 'Data of $syncedOn';
+
+  @override
+  void initState() {
+    super.initState();
+    key.text = lastKey;
+    localFile('address.txt').then((f) async {
+      if (await f.exists()) {
+        final saved = await f.readAsString();
+        if (mounted && address.text.isEmpty) address.text = saved;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    address.dispose();
+    key.dispose();
+    super.dispose();
+  }
+
+  Future<void> sync() async {
+    lastKey = key.text.trim();
+    setState(() {
+      busy = true;
+      status = 'Downloading...';
+    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    String result;
+    try {
+      final base = address.text.trim().replaceAll(RegExp(r'/+$'), '');
+      final waiting = allEntries().where((e) => e['status'] == 'new').toList();
+      if (waiting.isNotEmpty) {
+        final up = await client.postUrl(Uri.parse('$base/upload'));
+        up.headers.set('X-Key', key.text.trim());
+        up.add(utf8.encode(jsonEncode({'entries': waiting})));
+        final reply = await up.close().timeout(const Duration(minutes: 1));
+        final text = await reply.transform(utf8.decoder).join();
+        if (reply.statusCode != 200) {
+          throw HttpException(reply.statusCode == 401
+              ? 'Wrong key'
+              : 'Upload failed (${reply.statusCode})');
+        }
+        final statuses = jsonDecode(text)['statuses'];
+        for (final Entry e in [...orders, ...receipts, ...damages]) {
+          final st = statuses[e.id];
+          if (st != null) {
+            if (!e.sent) e.sentOn = dayOf(DateTime.now());
+            e.sent = true;
+            e.status = st;
+          }
+        }
+        purgeOldOrders();
+        saveEntries();
+      }
+      final request = await client.getUrl(Uri.parse('$base/sync'));
+      request.headers.set('X-Key', key.text.trim());
+      final response =
+          await request.close().timeout(const Duration(minutes: 3));
+      final body = await response.transform(utf8.decoder).join();
+      if (response.statusCode == 401) {
+        result = 'Wrong key. Check the key on the office PC.';
+      } else if (response.statusCode != 200) {
+        result = 'Server error. Check the office PC window.';
+      } else {
+        load(jsonDecode(body));
+        await (await localFile('sync.json')).writeAsString(body);
+        await (await localFile('address.txt')).writeAsString(base);
+        final count = routes.values.fold(0, (n, l) => n + l.length);
+        result = 'Loaded $count parties and ${items.length} items';
+      }
+    } catch (e) {
+      result = 'Could not sync. Check Wi-Fi and the address.\n$e';
+    } finally {
+      client.close(force: true);
+    }
+    if (mounted) {
+      setState(() {
+        busy = false;
+        status = result;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Sync')),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            TextField(
+              controller: address,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                  labelText: 'Phone address shown on the office PC'),
+            ),
+            TextField(
+              controller: key,
+              autocorrect: false,
+              decoration: const InputDecoration(labelText: 'Key'),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+                onPressed: busy ? null : sync, child: const Text('Sync now')),
+            const SizedBox(height: 16),
+            if (busy) const Center(child: CircularProgressIndicator()),
+            Text(status),
+          ],
+        ),
+      );
+}
+
+class OrderPage extends StatefulWidget {
+  const OrderPage(this.customer, {this.editing, super.key});
+  final Customer customer;
+  final Order? editing;
+  @override
+  State<OrderPage> createState() => _OrderPageState();
+}
+
+class _OrderPageState extends State<OrderPage> {
+  final qty = <String, int>{};
+  String query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final old = widget.editing;
+    if (old != null) qty.addAll(old.qty);
+  }
+
+  Future<void> delete() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Delete this order?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Keep')),
+          TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    orders.remove(widget.editing);
+    saveEntries();
+    Navigator.pop(context);
+  }
+
+  void change(String item, int by) => setState(() {
+        final n = (qty[item] ?? 0) + by;
+        if (n > 0) {
+          qty[item] = n;
+        } else {
+          qty.remove(item);
+        }
+      });
+
+  void save() {
+    final fresh = Order(widget.customer.name, Map.of(qty),
+        partyCode: widget.customer.code);
+    final old = widget.editing;
+    final at = old == null ? -1 : orders.indexOf(old);
+    if (old != null && at >= 0) {
+      fresh.id = old.id;
+      fresh.created = old.created;
+      orders[at] = fresh;
+    } else {
+      orders.add(fresh);
+    }
+    saveEntries();
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Order saved')));
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: Text(widget.customer.name),
+          actions: [
+            if (widget.editing != null)
+              IconButton(
+                tooltip: 'Delete order',
+                icon: const Icon(Icons.delete),
+                onPressed: delete,
+              ),
+          ],
+        ),
+        body: Builder(builder: (context) {
+          final q = query.trim().toLowerCase();
+          final shown = q.isEmpty
+              ? qty.keys.toList()
+              : items.keys
+                  .where((n) => n.toLowerCase().contains(q))
+                  .take(100)
+                  .toList();
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: TextField(
+                  decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search item (clear to see the order)'),
+                  onChanged: (v) => setState(() => query = v),
+                ),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: shown.length,
+                  itemBuilder: (_, n) {
+                    final name = shown[n];
+                    return ListTile(
+                      title: Text(name),
+                      subtitle: Text('Rate ${money(items[name] ?? 0)}   MRP ${money(itemMrp[name] ?? 0)}   Stock ${qtyText(itemStock[name] ?? 0)}'),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Remove one',
+                            icon: const Icon(Icons.remove),
+                            onPressed: () => change(name, -1),
+                          ),
+                          Text('${qty[name] ?? 0}'),
+                          IconButton(
+                            tooltip: 'Add one',
+                            icon: const Icon(Icons.add),
+                            onPressed: () => change(name, 1),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+        }),
+        bottomNavigationBar: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: FilledButton(
+              onPressed: qty.isEmpty ? null : save,
+              child: Text('Save order: ${money(orderTotal(qty))} + GST'),
+            ),
+          ),
+        ),
+      );
+}
+
+class OrdersPage extends StatefulWidget {
+  const OrdersPage({super.key});
+  @override
+  State<OrdersPage> createState() => _OrdersPageState();
+}
+
+class _OrdersPageState extends State<OrdersPage> {
+  @override
+  void initState() {
+    super.initState();
+    purgeOldOrders();
+  }
+
+  bool old(Order o) =>
+      DateTime.now().difference(DateTime.parse(o.created)).inDays >=
+      maxUnsentDays;
+
+  Future<void> openOrder(Order o) async {
+    if (o.sent) {
+      await showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: Text(o.customer),
+          content: Text(
+              '${o.qty.entries.map((e) => '${e.key} x ${e.value}').join('\n')}\n\n'
+              'Total ${money(o.total)} + GST\n'
+              'This order is already with the office. Changes can only be made on the PC.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c), child: const Text('Close'))
+          ],
+        ),
+      );
+      return;
+    }
+    await Navigator.push(
+        context,
+        MaterialPageRoute(
+            builder: (_) => OrderPage(
+                Customer(o.customer, '', 0, o.partyCode),
+                editing: o)));
+    if (mounted) setState(() {});
+  }
+
+  Widget tile(Order o) => ListTile(
+        title: Text(o.customer),
+        subtitle: Text(o.qty.entries
+                .map((e) => '${e.key} x ${e.value}')
+                .join(', ') +
+            '\n${o.label}${!o.sent && old(o) ? ' - OLD, upload or delete it' : ''}'),
+        isThreeLine: true,
+        trailing: Text(money(o.total)),
+        onTap: () => openOrder(o),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final waiting = orders.where((o) => !o.sent).toList();
+    final sentToday = orders.where((o) => o.sent).toList();
+    double sum(List<Order> l) => l.fold(0.0, (t, o) => t + o.total);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Saved orders')),
+      body: orders.isEmpty
+          ? const Center(
+              child: Text('No orders yet. Open a customer to add one.'))
+          : ListView(
+              children: [
+                ListTile(
+                  title: Text('Not uploaded: ${waiting.length} orders'),
+                  subtitle: const Text('Tap an order to change or delete it.'),
+                  trailing: Text(money(sum(waiting))),
+                ),
+                for (final o in waiting) tile(o),
+                const Divider(),
+                ListTile(
+                  title: Text('Uploaded today: ${sentToday.length} orders'),
+                  subtitle: const Text('Cleared tomorrow. Changes only on the PC.'),
+                  trailing: Text(money(sum(sentToday))),
+                ),
+                for (final o in sentToday) tile(o),
+              ],
+            ),
+    );
+  }
+}
+
+class CollectPage extends StatefulWidget {
+  const CollectPage(this.customer, {super.key});
+  final Customer customer;
+  @override
+  State<CollectPage> createState() => _CollectPageState();
+}
+
+class _CollectPageState extends State<CollectPage> {
+  final amount = TextEditingController();
+  final number = TextEditingController();
+  final bank = TextEditingController();
+  final receiptNo = TextEditingController();
+  bool cheque = false;
+  DateTime date = DateTime.now();
+  String? error;
+
+  @override
+  void dispose() {
+    amount.dispose();
+    number.dispose();
+    bank.dispose();
+    receiptNo.dispose();
+    super.dispose();
+  }
+
+  String get day => '${date.day}/${date.month}/${date.year}';
+
+  Future<void> pickDate() async {
+    final d = await showDatePicker(
+      context: context,
+      initialDate: date,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2035),
+    );
+    if (d != null && mounted) setState(() => date = d);
+  }
+
+  void save() {
+    final v = double.tryParse(amount.text.trim());
+    if (v == null || !v.isFinite || v <= 0) {
+      setState(() => error = 'Enter an amount above zero');
+      return;
+    }
+    if (cheque &&
+        (number.text.trim().isEmpty || bank.text.trim().isEmpty)) {
+      setState(() => error = 'Enter the cheque number and bank');
+      return;
+    }
+    final no = cheque ? '' : receiptNo.text.trim();
+    if (!cheque && no.isEmpty) {
+      setState(() => error = 'Give a cash receipt and enter its number');
+      return;
+    }
+    if (!cheque &&
+        receipts.any((r) => r.receiptNo.toLowerCase() == no.toLowerCase())) {
+      setState(() => error = 'Receipt number $no is already used');
+      return;
+    }
+    final details = cheque
+        ? 'Cheque no. ${number.text.trim()}\nBank: ${bank.text.trim()}\nCheque date: $day'
+        : 'Cash, receipt no. $no';
+    receipts.add(Receipt(widget.customer.name, v, details, no));
+    saveEntries();
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Collection saved')));
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text(widget.customer.name)),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text('Outstanding: ${money(balance(widget.customer))}'),
+            ...billTiles(widget.customer),
+            SwitchListTile(
+              title: const Text('Paid by cheque'),
+              value: cheque,
+              onChanged: (v) => setState(() => cheque = v),
+            ),
+            TextField(
+              controller: amount,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Amount'),
+            ),
+            if (!cheque)
+              TextField(
+                controller: receiptNo,
+                decoration: const InputDecoration(
+                    labelText: 'Cash receipt number'),
+              ),
+            if (cheque) ...[
+              TextField(
+                controller: number,
+                decoration:
+                    const InputDecoration(labelText: 'Cheque number'),
+              ),
+              TextField(
+                controller: bank,
+                decoration: const InputDecoration(labelText: 'Bank'),
+              ),
+              TextButton(
+                onPressed: pickDate,
+                child: Text('Cheque date: $day'),
+              ),
+            ],
+            if (error != null)
+              Text(error!,
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.error)),
+            const SizedBox(height: 16),
+            FilledButton(
+                onPressed: save, child: const Text('Save collection')),
+          ],
+        ),
+      );
+}
+
+class ReceiptsPage extends StatelessWidget {
+  const ReceiptsPage({super.key});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Collections')),
+        body: receipts.isEmpty
+            ? const Center(child: Text('No collections yet.'))
+            : ListView(
+                children: [
+                  for (final r in receipts)
+                    ListTile(
+                      title: Text(r.customer),
+                      subtitle: Text(
+                          '${r.details}${r.pending && r.open ? '\nStatus: Pending' : ''}\n${r.label}'),
+                      trailing: Text(money(r.amount)),
+                    ),
+                ],
+              ),
+      );
+}
+
+class DamagePage extends StatefulWidget {
+  const DamagePage(this.customer, {super.key});
+  final Customer customer;
+  @override
+  State<DamagePage> createState() => _DamagePageState();
+}
+
+class _DamagePageState extends State<DamagePage> {
+  final qty = TextEditingController();
+  final remark = TextEditingController();
+  String? item;
+  String? error;
+
+  @override
+  void dispose() {
+    qty.dispose();
+    remark.dispose();
+    super.dispose();
+  }
+
+  void save() {
+    final n = int.tryParse(qty.text.trim());
+    if (n == null || n <= 0) {
+      setState(() => error = 'Enter a whole quantity above zero');
+      return;
+    }
+    final picked = item;
+    if (picked == null) {
+      setState(() => error = 'Pick an item from the list first');
+      return;
+    }
+    damages.add(Damage(widget.customer.name, picked, n, remark.text.trim()));
+    saveEntries();
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Damage entry saved')));
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text(widget.customer.name)),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Autocomplete<String>(
+              optionsBuilder: (v) => v.text.trim().isEmpty
+                  ? const Iterable<String>.empty()
+                  : items.keys
+                      .where((n) => n
+                          .toLowerCase()
+                          .contains(v.text.trim().toLowerCase()))
+                      .take(50),
+              onSelected: (v) => item = v,
+              fieldViewBuilder: (_, controller, focus, submit) => TextField(
+                controller: controller,
+                focusNode: focus,
+                onChanged: (_) => item = null,
+                decoration:
+                    const InputDecoration(labelText: 'Search and pick item'),
+              ),
+            ),
+            TextField(
+              controller: qty,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                  labelText: 'Damaged quantity', errorText: error),
+            ),
+            TextField(
+              controller: remark,
+              decoration:
+                  const InputDecoration(labelText: 'Remark (optional)'),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+                onPressed: save, child: const Text('Save damage entry')),
+          ],
+        ),
+      );
+}
+
+class DamagesPage extends StatelessWidget {
+  const DamagesPage({super.key});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Damage entries')),
+        body: damages.isEmpty
+            ? const Center(child: Text('No damage entries yet.'))
+            : ListView(
+                children: [
+                  for (final d in damages)
+                    ListTile(
+                      title: Text(d.customer),
+                      subtitle: Text(
+                          '${d.item}${d.remark.isEmpty ? '' : '\n${d.remark}'}\n${d.label}'),
+                      trailing: Text('Qty ${d.qty}'),
+                    ),
+                ],
+              ),
+      );
+}
+
+class LedgerPage extends StatelessWidget {
+  const LedgerPage(this.customer, {super.key});
+  final Customer customer;
+
+  @override
+  Widget build(BuildContext context) {
+    var running = customer.outstanding;
+    final rows = <Widget>[
+      ListTile(
+        title: const Text('Outstanding at last sync'),
+        trailing: Text(money(running)),
+      ),
+    ];
+    for (final r
+        in receipts.where((r) => r.customer == customer.name && r.open)) {
+      if (!r.pending) running -= r.amount;
+      rows.add(ListTile(
+        title: Text(r.details),
+        subtitle: Text(r.pending
+            ? 'Pending clearance: ${money(r.amount)}'
+            : 'Received ${money(r.amount)}'),
+        trailing: Text(money(running)),
+      ));
+    }
+    return Scaffold(
+      appBar: AppBar(title: Text('${customer.name} ledger')),
+      body: ListView(
+        children: [
+          ...rows,
+          const Divider(),
+          ListTile(
+            title: const Text('Cheques pending'),
+            trailing: Text(money(pendingCheques(customer))),
+          ),
+          ListTile(
+            title: const Text('Balance due'),
+            trailing: Text(money(running)),
+          ),
+        ],
+      ),
+    );
+  }
+}
