@@ -123,7 +123,7 @@ Future<File> localFile(String name) async =>
 
 void load(dynamic data) {
   final newRoutes = <String, List<Customer>>{};
-  final newBills = <String, List<(int, double)>>{};
+  final newBills = <String, List<(int, double, String)>>{};
   final newDays = <String, int>{};
   final newItems = <String, double>{};
   final newCodes = <String, String>{};
@@ -145,7 +145,8 @@ void load(dynamic data) {
       for (final b in p['open_bills'])
         (
           today.difference(DateTime.parse(b['date'])).inDays,
-          (b['amount'] as num).toDouble()
+          (b['amount'] as num).toDouble(),
+          '${b['bill_no'] ?? ''}'
         ),
     ];
   }
@@ -175,6 +176,7 @@ var itemCodes = <String, String>{};
 var itemMrp = <String, double>{};
 var itemStock = <String, double>{};
 var lastKey = '';
+var serverBase = '';
 
 class Order extends Entry {
   Order(this.customer, this.qty,
@@ -246,7 +248,7 @@ final damages = <Damage>[];
 
 final orders = <Order>[];
 
-var bills = <String, List<(int, double)>>{};
+var bills = <String, List<(int, double, String)>>{};
 var creditDays = <String, int>{};
 
 // Cash is set against the oldest bill first. Pending cheques are not counted.
@@ -256,7 +258,7 @@ var creditDays = <String, int>{};
   final sorted = [...?bills[c.name]]..sort((a, b) => b.$1.compareTo(a.$1));
   final lines = <String>[];
   var total = 0.0;
-  for (final (age, amount) in sorted) {
+  for (final (age, amount, _) in sorted) {
     final used = paid < amount ? paid : amount;
     paid -= used;
     final due = amount - used;
@@ -421,11 +423,12 @@ List<Widget> billTiles(Customer c) {
       child: Text('Open bills, oldest first',
           style: TextStyle(fontWeight: FontWeight.w600)),
     ),
-    for (final (age, amount) in list)
+    for (final (age, amount, ref) in list)
       ListTile(
         dense: true,
         contentPadding: EdgeInsets.zero,
-        title: Text('$age days old'),
+        title: Text(ref.isEmpty ? 'Bill' : ref),
+        subtitle: Text('$age days old'),
         trailing: Text(
           money(amount),
           style: TextStyle(
@@ -980,6 +983,7 @@ class _SyncPageState extends State<SyncPage> {
         load(jsonDecode(body));
         await (await localFile('sync.json')).writeAsString(body);
         await (await localFile('address.txt')).writeAsString(base);
+        serverBase = base;
         final count = routes.values.fold(0, (n, l) => n + l.length);
         result = 'Loaded $count parties and ${items.length} items';
       }
@@ -1494,43 +1498,149 @@ class DamagesPage extends StatelessWidget {
       );
 }
 
-class LedgerPage extends StatelessWidget {
+class LedgerPage extends StatefulWidget {
   const LedgerPage(this.customer, {super.key});
   final Customer customer;
+  @override
+  State<LedgerPage> createState() => _LedgerPageState();
+}
+
+class _LedgerPageState extends State<LedgerPage> {
+  Map<String, dynamic>? data;
+  String? error;
+  bool loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    fetch();
+  }
+
+  Future<void> fetch() async {
+    if (serverBase.isEmpty || lastKey.isEmpty) {
+      setState(() => error =
+          'To see the office ledger, sync once on the office Wi-Fi first.');
+      return;
+    }
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final code = Uri.encodeQueryComponent(widget.customer.code);
+      final request =
+          await client.getUrl(Uri.parse('$serverBase/ledger?code=$code'));
+      request.headers.set('X-Key', lastKey);
+      final response =
+          await request.close().timeout(const Duration(seconds: 90));
+      final body = await response.transform(utf8.decoder).join();
+      if (response.statusCode == 200) {
+        data = jsonDecode(body);
+      } else if (response.statusCode == 401) {
+        error = 'Wrong key. Sync again.';
+      } else {
+        error = 'Server error. Check the office PC window.';
+      }
+    } catch (_) {
+      error = 'Could not reach the office PC.';
+    } finally {
+      client.close(force: true);
+    }
+    if (mounted) setState(() => loading = false);
+  }
+
+  String day(String iso) {
+    final p = iso.split('-');
+    return p.length == 3 && p[0].length == 4
+        ? '${p[2]}/${p[1]}/${p[0].substring(2)}'
+        : iso;
+  }
 
   @override
   Widget build(BuildContext context) {
-    var running = customer.outstanding;
-    final rows = <Widget>[
-      ListTile(
-        title: const Text('Outstanding at last sync'),
-        trailing: Text(money(running)),
-      ),
-    ];
-    for (final r
-        in receipts.where((r) => r.customer == customer.name && r.open)) {
-      if (!r.pending) running -= r.amount;
-      rows.add(ListTile(
-        title: Text(r.details),
-        subtitle: Text(r.pending
-            ? 'Pending clearance: ${money(r.amount)}'
-            : 'Received ${money(r.amount)}'),
-        trailing: Text(money(running)),
-      ));
-    }
+    final c = widget.customer;
+    final office = data?['balance'] as num?;
+    final lines = [...?(data?['entries'] as List?)].reversed.toList();
+    final mine = receipts.where((r) => r.customer == c.name && r.open);
     return Scaffold(
-      appBar: AppBar(title: Text('${customer.name} ledger')),
+      appBar: AppBar(
+        title: Text('${c.name} ledger'),
+        actions: [
+          IconButton(
+              tooltip: 'Refresh',
+              icon: const Icon(Icons.refresh),
+              onPressed: loading ? null : fetch),
+        ],
+      ),
       body: ListView(
         children: [
-          ...rows,
-          const Divider(),
-          ListTile(
-            title: const Text('Cheques pending'),
-            trailing: Text(money(pendingCheques(customer))),
+          if (loading) const LinearProgressIndicator(),
+          panel(
+            context,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (office != null)
+                  Text(
+                      'Office books: ${money(office.abs().toDouble())} ${office >= 0 ? 'D' : 'C'}'
+                      '${data?['as_of'] == null ? '' : ' on ${day('${data?['as_of']}')}'}'),
+                Text('Outstanding with phone entries: ${money(balance(c))}',
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.w700)),
+                if (error != null)
+                  Text(error!,
+                      style: TextStyle(color: Colors.red.shade800)),
+                if (data?['note'] != null) Text('${data?['note']}'),
+              ],
+            ),
           ),
-          ListTile(
-            title: const Text('Balance due'),
-            trailing: Text(money(running)),
+          if (mine.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+              child: Text('On this phone, not yet in the office books',
+                  style: Theme.of(context).textTheme.titleSmall),
+            ),
+          for (final r in mine)
+            ListTile(
+              dense: true,
+              title: Text(r.details.replaceAll('\n', ', ')),
+              subtitle: Text(r.label),
+              trailing: Text(money(r.amount),
+                  style: TextStyle(color: Colors.blue.shade800)),
+            ),
+          for (final e in lines)
+            ListTile(
+              dense: true,
+              title: Text(
+                  '${e['text'] ?? ''}'.isEmpty ? '${e['ref'] ?? ''}' : '${e['text']}'),
+              subtitle: Text('${day('${e['date']}')}   ${e['type'] ?? ''}'
+                  '${e['pdc'] == 1 ? '   (cheque not yet passed)' : ''}'),
+              trailing: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    ((e['debit'] ?? 0) as num) > 0
+                        ? '${money(((e['debit']) as num).toDouble())} D'
+                        : '${money(((e['credit'] ?? 0) as num).toDouble())} C',
+                    style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: ((e['debit'] ?? 0) as num) > 0
+                            ? Colors.red.shade800
+                            : Colors.blue.shade800),
+                  ),
+                  if (e['balance'] != null)
+                    Text(
+                        '${money(((e['balance']) as num).abs().toDouble())} ${((e['balance']) as num) >= 0 ? 'D' : 'C'}',
+                        style: const TextStyle(fontSize: 12)),
+                ],
+              ),
+            ),
+          const Padding(
+            padding: EdgeInsets.all(20),
+            child: Center(child: Text('** CONFIRM BALANCE WITH OFFICE **')),
           ),
         ],
       ),
