@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -39,8 +40,13 @@ Future<void> main() async {
 }
 
 class Customer {
-  const Customer(this.name, this.place, this.outstanding, [this.code = '']);
-  final String name, place, code;
+  const Customer(this.name, this.place, this.outstanding,
+      [this.code = '',
+      this.gst = '',
+      this.phones = const [],
+      this.address = '']);
+  final String name, place, code, gst, address;
+  final List<String> phones;
   final double outstanding;
 }
 
@@ -157,7 +163,8 @@ void load(dynamic data) {
     newRoutes
         .putIfAbsent(route, () => [])
         .add(Customer(name, place, (p['outstanding'] as num).toDouble(),
-            '${p['code']}'));
+            '${p['code']}', '${p['gst'] ?? ''}',
+            [for (final x in p['phones'] ?? []) '$x'], '${p['address'] ?? ''}'));
     newDays[name] = (p['credit_days'] as num).toInt();
     newBills[name] = [
       for (final b in p['open_bills'])
@@ -657,20 +664,35 @@ class _CustomersTabState extends State<CustomersTab> {
     if (mounted) setState(() {});
   }
 
-  Widget tag(String label, bool on) => Container(
-        margin: const EdgeInsets.only(right: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: on
-              ? Theme.of(context).colorScheme.primaryContainer
-              : Colors.grey.shade200,
-          borderRadius: BorderRadius.circular(12),
+  Future<void> openPage(Customer c, Widget page) async {
+    warnOverdue(context, c);
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+    if (mounted) setState(() {});
+  }
+
+  Widget act(String label, bool done, VoidCallback onTap) => Expanded(
+        child: Padding(
+          padding: const EdgeInsets.only(right: 6),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: onTap,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: done
+                    ? Theme.of(context).colorScheme.primaryContainer
+                    : Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                    color: Theme.of(context).colorScheme.outlineVariant),
+              ),
+              child: Text(label,
+                  style: const TextStyle(
+                      fontSize: 12, fontWeight: FontWeight.w600)),
+            ),
+          ),
         ),
-        child: Text(label,
-            style: TextStyle(
-                fontSize: 12,
-                color: on ? null : Colors.grey.shade600,
-                fontWeight: on ? FontWeight.w600 : FontWeight.normal)),
       );
 
   Widget card(Customer c) {
@@ -694,15 +716,21 @@ class _CustomersTabState extends State<CustomersTab> {
                 style: const TextStyle(fontWeight: FontWeight.w700)),
           ]),
           if (c.place.isNotEmpty) Text(c.place),
+          Text(c.gst.isEmpty ? 'Unregistered' : 'GST ${c.gst}',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+          if (c.phones.isNotEmpty)
+            Text(c.phones.join('  |  '),
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
           if (info.total > 0)
             Text('Overdue ${money(info.total)}',
                 style: TextStyle(
                     color: Colors.red.shade800, fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           Row(children: [
-            tag('Order', hasOrder),
-            tag('Collection', hasPay),
-            tag('Damage', hasDamage),
+            act('Order', hasOrder, () => openPage(c, OrderPage(c))),
+            act('Collection', hasPay, () => openPage(c, CollectPage(c))),
+            act('Damage', hasDamage, () => openPage(c, DamagePage(c))),
+            act('Ledger', false, () => openPage(c, LedgerPage(c))),
           ]),
         ],
       ),
@@ -726,22 +754,38 @@ class _CustomersTabState extends State<CustomersTab> {
           ? const Center(child: Text('No data yet. Open the Sync tab and download.'))
           : Column(
               children: [
-                SizedBox(
-                  height: 48,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    children: [
-                      for (final n in [null, ...names])
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(n ?? 'All routes'),
-                            selected: tabRoute == n,
-                            onSelected: (_) => setState(() => tabRoute = n),
-                          ),
-                        ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                  child: PopupMenuButton<String>(
+                    tooltip: 'Choose route',
+                    onSelected: (v) =>
+                        setState(() => tabRoute = v.isEmpty ? null : v),
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: '', child: Text('All routes')),
+                      for (final n in names)
+                        PopupMenuItem(value: n, child: Text(n)),
                     ],
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                            color: Theme.of(context).colorScheme.outlineVariant),
+                      ),
+                      child: Row(children: [
+                        const Icon(Icons.route),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(tabRoute ?? 'All routes',
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w600)),
+                        ),
+                        const Icon(Icons.arrow_drop_down),
+                      ]),
+                    ),
                   ),
                 ),
                 Padding(
@@ -834,6 +878,9 @@ class _CustomerPageState extends State<CustomerPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (c.place.isNotEmpty) Text(c.place),
+                if (c.address.isNotEmpty) Text(c.address),
+                Text(c.gst.isEmpty ? 'Unregistered' : 'GST ${c.gst}'),
+                if (c.phones.isNotEmpty) Text('Phone: ${c.phones.join(', ')}'),
                 const SizedBox(height: 8),
                 Text('Outstanding ${money(balance(c))}',
                     style: const TextStyle(
@@ -983,6 +1030,12 @@ class _OutstandingPageState extends State<OutstandingPage> {
   }
 }
 
+String bytesText(int n) => n < 1024
+    ? '$n B'
+    : n < 1024 * 1024
+        ? '${(n / 1024).toStringAsFixed(0)} KB'
+        : '${(n / 1048576).toStringAsFixed(1)} MB';
+
 class SyncPage extends StatefulWidget {
   const SyncPage({super.key});
   @override
@@ -992,16 +1045,33 @@ class SyncPage extends StatefulWidget {
 class _SyncPageState extends State<SyncPage> {
   late final address = TextEditingController(text: serverBase);
   bool busy = false;
+  double? progress; // null while waiting or when the size is not known
+  String detail = '';
   String status = loadError.isNotEmpty
       ? 'Saved entries could not be read: $loadError'
       : syncedOn.isEmpty
-          ? 'Not synced yet'
+          ? 'Not downloaded yet'
           : 'Data of $syncedOn';
 
   @override
   void dispose() {
     address.dispose();
     super.dispose();
+  }
+
+  int get waiting =>
+      [...orders, ...receipts, ...damages].where((e) => !e.sent).length;
+
+  String get base => address.text.trim().replaceAll(RegExp(r'/+$'), '');
+
+  void show(String text, {double? bar, String info = ''}) {
+    if (mounted) {
+      setState(() {
+        status = text;
+        progress = bar;
+        detail = info;
+      });
+    }
   }
 
   Future<void> logout() async {
@@ -1034,72 +1104,122 @@ class _SyncPageState extends State<SyncPage> {
         MaterialPageRoute(builder: (_) => const LoginPage()), (_) => false);
   }
 
-  Future<void> sync() async {
-    setState(() {
-      busy = true;
-      status = 'Downloading...';
-    });
+  Future<void> upload() async {
+    final list = allEntries().where((e) => e['status'] == 'new').toList();
+    if (list.isEmpty) {
+      show('Nothing to upload.');
+      return;
+    }
+    setState(() => busy = true);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
     String result;
     try {
-      final base = address.text.trim().replaceAll(RegExp(r'/+$'), '');
-      final waiting = allEntries().where((e) => e['status'] == 'new').toList();
-      if (waiting.isNotEmpty) {
-        final up = await client.postUrl(Uri.parse('$base/upload'));
-        up.headers.set('X-Token', authToken);
-        final payload = utf8.encode(jsonEncode({'entries': waiting}));
-        up.headers.contentLength = payload.length;
-        up.headers.set('Content-Type', 'application/json');
-        up.add(payload);
-        final reply = await up.close().timeout(const Duration(minutes: 1));
-        final text = await reply.transform(utf8.decoder).join();
-        if (reply.statusCode != 200) {
-          throw HttpException(reply.statusCode == 401
-              ? 'Login no longer valid. Log out and log in again.'
-              : 'Upload failed (${reply.statusCode})');
+      final payload = utf8.encode(jsonEncode({'entries': list}));
+      final up = await client.postUrl(Uri.parse('$base/upload'));
+      up.headers.set('X-Token', authToken);
+      up.headers.set('Content-Type', 'application/json');
+      up.headers.contentLength = payload.length;
+      var sent = 0;
+      final clock = Stopwatch()..start();
+      while (sent < payload.length) {
+        final end = min(sent + 16384, payload.length);
+        up.add(payload.sublist(sent, end));
+        await up.flush();
+        sent = end;
+        if (clock.elapsedMilliseconds > 100 || sent == payload.length) {
+          clock.reset();
+          show('Uploading ${list.length} entries...',
+              bar: sent / payload.length,
+              info:
+                  '${bytesText(sent)} of ${bytesText(payload.length)} (${(100 * sent / payload.length).round()}%)');
         }
-        final statuses = jsonDecode(text)['statuses'];
-        for (final Entry e in [...orders, ...receipts, ...damages]) {
-          final st = statuses[e.id];
-          if (st != null) {
-            if (!e.sent) e.sentOn = dayOf(DateTime.now());
-            e.sent = true;
-            e.status = st;
-          }
+      }
+      show('Waiting for the office PC...',
+          info: '${bytesText(payload.length)} sent');
+      final reply = await up.close().timeout(const Duration(minutes: 2));
+      final text = await reply.transform(utf8.decoder).join();
+      if (reply.statusCode != 200) {
+        throw HttpException(reply.statusCode == 401
+            ? 'Login no longer valid. Log out and log in again.'
+            : 'Upload failed (${reply.statusCode})');
+      }
+      final statuses = jsonDecode(text)['statuses'];
+      for (final Entry e in [...orders, ...receipts, ...damages]) {
+        final st = statuses[e.id];
+        if (st != null) {
+          if (!e.sent) e.sentOn = dayOf(DateTime.now());
+          e.sent = true;
+          e.status = st;
         }
-        purgeOldOrders();
-        saveEntries();
       }
-      final request = await client.getUrl(Uri.parse('$base/sync'));
-      request.headers.set('X-Token', authToken);
-      final response =
-          await request.close().timeout(const Duration(minutes: 3));
-      final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode == 401) {
-        result = 'Login no longer valid. Log out and log in again.';
-      } else if (response.statusCode != 200) {
-        result = 'Server error. Check the office PC window.';
-      } else {
-        load(jsonDecode(body));
-        await (await localFile('sync.json')).writeAsString(body);
-        serverBase = base;
-        await saveSession();
-        final count = routes.values.fold(0, (n, l) => n + l.length);
-        result = 'Loaded $count parties and ${items.length} items';
-      }
+      purgeOldOrders();
+      saveEntries();
+      serverBase = base;
+      await saveSession();
+      result = 'Uploaded ${list.length} entries';
     } catch (e) {
       result = e is HttpException
           ? e.message
-          : 'Could not sync. Check Wi-Fi and the address.\n$e';
+          : 'Could not upload. Check Wi-Fi and the address.\n$e';
     } finally {
       client.close(force: true);
     }
     if (mounted) {
-      setState(() {
-        busy = false;
-        status = result;
-      });
+      setState(() => busy = false);
+      show(result, bar: null);
+    }
+  }
+
+  Future<void> download() async {
+    setState(() => busy = true);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    String result;
+    try {
+      show('Waiting for the office PC...');
+      final request = await client.getUrl(Uri.parse('$base/sync'));
+      request.headers.set('X-Token', authToken);
+      final response =
+          await request.close().timeout(const Duration(minutes: 3));
+      if (response.statusCode == 401) {
+        throw HttpException('Login no longer valid. Log out and log in again.');
+      }
+      if (response.statusCode != 200) {
+        throw HttpException('Server error. Check the office PC window.');
+      }
+      final total = response.contentLength;
+      final bytes = BytesBuilder(copy: false);
+      final clock = Stopwatch()..start();
+      await for (final chunk in response.timeout(const Duration(seconds: 60))) {
+        bytes.add(chunk);
+        if (clock.elapsedMilliseconds > 100) {
+          clock.reset();
+          show('Downloading...',
+              bar: total > 0 ? bytes.length / total : null,
+              info: total > 0
+                  ? '${bytesText(bytes.length)} of ${bytesText(total)} (${(100 * bytes.length / total).round()}%)'
+                  : '${bytesText(bytes.length)} downloaded');
+        }
+      }
+      show('Saving...', bar: 1, info: '${bytesText(bytes.length)} downloaded');
+      final body = utf8.decode(bytes.takeBytes());
+      load(jsonDecode(body));
+      await (await localFile('sync.json')).writeAsString(body);
+      serverBase = base;
+      await saveSession();
+      final count = routes.values.fold(0, (n, l) => n + l.length);
+      result = 'Downloaded $count parties and ${items.length} items';
+    } catch (e) {
+      result = e is HttpException
+          ? e.message
+          : 'Could not download. Check Wi-Fi and the address.\n$e';
+    } finally {
+      client.close(force: true);
+    }
+    if (mounted) {
+      setState(() => busy = false);
+      show(result, bar: null);
     }
   }
 
@@ -1118,10 +1238,25 @@ class _SyncPageState extends State<SyncPage> {
                   labelText: 'Office address (changes if the office PC changes)'),
             ),
             const SizedBox(height: 16),
-            FilledButton(
-                onPressed: busy ? null : sync, child: const Text('Sync now')),
-            const SizedBox(height: 16),
-            if (busy) const Center(child: CircularProgressIndicator()),
+            FilledButton.icon(
+              onPressed: busy ? null : upload,
+              icon: const Icon(Icons.upload),
+              label: Text('Upload entries ($waiting not sent)'),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.tonalIcon(
+              onPressed: busy ? null : download,
+              icon: const Icon(Icons.download),
+              label: const Text('Download parties, bills and items'),
+            ),
+            const SizedBox(height: 20),
+            if (busy) LinearProgressIndicator(value: progress),
+            if (detail.isNotEmpty && busy)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(detail),
+              ),
+            const SizedBox(height: 8),
             Text(status),
             const SizedBox(height: 32),
             OutlinedButton(
